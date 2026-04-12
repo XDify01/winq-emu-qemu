@@ -123,7 +123,9 @@ void sdl2_window_create(struct sdl2_console *scon)
         SDL_GL_SetSwapInterval(0);
 
 #ifdef CONFIG_OPENGL
-        qemu_egl_display = eglGetCurrentDisplay();
+        if (epoxy_has_egl()) {
+            qemu_egl_display = eglGetCurrentDisplay();
+        }
 #endif
     } else {
         /* The SDL renderer is only used by sdl2-2D, when OpenGL is disabled */

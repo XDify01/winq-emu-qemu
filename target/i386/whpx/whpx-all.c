@@ -663,6 +663,63 @@ static void whpx_reset_mtrrs(CPUState *cpu)
     }
 }
 
+/*
+ * WHPX also keeps the Hyper-V synthetic MSRs across a system reset: the
+ * hypercall and reference-TSC overlay pages, the guest OS id and the SynIC
+ * (SCONTROL/SIMP/SIEFP/SINTx) the previous OS kernel programmed. After a
+ * guest reboot the old kernel's synthetic interrupts keep arriving on the
+ * old vectors, which the firmware sees as exceptions (#MC, vector 0x12),
+ * and the overlay pages sit on top of RAM the firmware now uses.
+ * Put them back to their architectural reset values.
+ */
+static void whpx_reset_hyperv(CPUState *cpu)
+{
+    struct whpx_state *whpx = &whpx_global;
+    WHV_REGISTER_NAME names[24];
+    WHV_REGISTER_VALUE vals[24];
+    HRESULT hr;
+    int n = 0;
+    int i;
+
+    if (!whpx->hyperv_enlightenments_allowed) {
+        return;
+    }
+
+    memset(vals, 0, sizeof(vals));
+    names[n++] = WHvX64RegisterHypercall;
+    names[n++] = WHvRegisterGuestOsId;
+    names[n++] = WHvRegisterReferenceTsc;
+    names[n++] = WHvRegisterVpAssistPage;
+
+    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+        whpx->partition, cpu->cpu_index, names, n, vals);
+    if (FAILED(hr)) {
+        warn_report("WHPX: Failed to reset Hyper-V MSRs, hr=%08lx", hr);
+    }
+
+    if (whpx_irqchip_in_kernel()) {
+        n = 0;
+        memset(vals, 0, sizeof(vals));
+        names[n++] = WHvRegisterScontrol;
+        names[n++] = WHvRegisterSiefp;
+        names[n++] = WHvRegisterSimp;
+        for (i = 0; i < 16; i++) {
+            names[n] = WHvRegisterSint0 + i;
+            vals[n++].Reg64 = 1ULL << 16; /* masked, vector 0 */
+        }
+        hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+            whpx->partition, cpu->cpu_index, names, n, vals);
+        if (FAILED(hr)) {
+            warn_report("WHPX: Failed to reset SynIC, hr=%08lx", hr);
+        }
+    }
+
+    if (getenv("WINQ_RESET_DEBUG")) {
+        fprintf(stderr, "[reset] vcpu %d hyperv msrs cleared\n",
+                cpu->cpu_index);
+    }
+}
+
 void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
 {
     struct whpx_state *whpx = &whpx_global;
@@ -694,6 +751,7 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
         /* get_registers doesn't read MTRRs back, so only push on reset. */
         if (level == WHPX_LEVEL_RESET_STATE) {
             whpx_reset_mtrrs(cpu);
+            whpx_reset_hyperv(cpu);
         }
     }
 

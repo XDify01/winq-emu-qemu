@@ -590,6 +590,39 @@ static void whpx_set_legacy_fp_registers(CPUState *cpu, WHPXStateLevel level)
     }
 }
 
+/*
+ * WINQ: on a system reset with the in-kernel (Hyper-V) APIC, put every AP
+ * back into wait-for-SIPI and drop any pending event. Without this the APs
+ * keep the activity state they had before the reboot, start executing at the
+ * reset vector next to the BSP, and the VM dies with "Unexpected VP exit code
+ * 4" (UnrecoverableException). With kernel-irqchip=off QEMU models the
+ * wait-for-SIPI state itself, which is why that and -smp 1 avoid the bug.
+ */
+static void whpx_reset_activity_state(CPUState *cpu)
+{
+    X86CPU *x86_cpu = X86_CPU(cpu);
+    WHV_REGISTER_VALUE reg;
+
+    if (!whpx_irqchip_in_kernel()) {
+        return;
+    }
+
+    memset(&reg, 0, sizeof(reg));
+    reg.InternalActivity.StartupSuspend = !cpu_is_bsp(x86_cpu);
+    whpx_set_reg(cpu, WHvRegisterInternalActivityState, reg);
+
+    memset(&reg, 0, sizeof(reg));
+    whpx_set_reg(cpu, WHvRegisterPendingInterruption, reg);
+    whpx_set_reg(cpu, WHvRegisterInterruptState, reg);
+    whpx_set_reg(cpu, WHvRegisterPendingEvent, reg);
+
+    if (getenv("WINQ_RESET_DEBUG")) {
+        fprintf(stderr, "[reset] vcpu %d bsp %d -> %s\n", cpu->cpu_index,
+                cpu_is_bsp(x86_cpu),
+                cpu_is_bsp(x86_cpu) ? "running" : "wait-for-SIPI");
+    }
+}
+
 void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
 {
     struct whpx_state *whpx = &whpx_global;
@@ -617,6 +650,7 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
      */
     if (level >= WHPX_LEVEL_RESET_STATE) {
         whpx_set_tsc(cpu);
+        whpx_reset_activity_state(cpu);
     }
 
     memset(&vcxt, 0, sizeof(struct whpx_register_set));

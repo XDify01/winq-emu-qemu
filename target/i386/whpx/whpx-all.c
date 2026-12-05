@@ -591,88 +591,6 @@ static void whpx_set_legacy_fp_registers(CPUState *cpu, WHPXStateLevel level)
 }
 
 /*
- * WINQ: on a system reset with the in-kernel (Hyper-V) APIC, put every AP
- * back into wait-for-SIPI and drop any pending event. Without this the APs
- * keep the activity state they had before the reboot, start executing at the
- * reset vector next to the BSP, and the VM dies with "Unexpected VP exit code
- * 4" (UnrecoverableException). With kernel-irqchip=off QEMU models the
- * wait-for-SIPI state itself, which is why that and -smp 1 avoid the bug.
- */
-static void whpx_reset_activity_state(CPUState *cpu)
-{
-    X86CPU *x86_cpu = X86_CPU(cpu);
-    WHV_REGISTER_VALUE reg;
-
-    if (!whpx_irqchip_in_kernel()) {
-        return;
-    }
-
-    memset(&reg, 0, sizeof(reg));
-    reg.InternalActivity.StartupSuspend = !cpu_is_bsp(x86_cpu);
-    whpx_set_reg(cpu, WHvRegisterInternalActivityState, reg);
-
-    memset(&reg, 0, sizeof(reg));
-    whpx_set_reg(cpu, WHvRegisterPendingInterruption, reg);
-    whpx_set_reg(cpu, WHvRegisterInterruptState, reg);
-    whpx_set_reg(cpu, WHvRegisterPendingEvent, reg);
-
-    if (getenv("WINQ_RESET_DEBUG")) {
-        fprintf(stderr, "[reset] vcpu %d bsp %d -> %s\n", cpu->cpu_index,
-                cpu_is_bsp(x86_cpu),
-                cpu_is_bsp(x86_cpu) ? "running" : "wait-for-SIPI");
-    }
-}
-
-/*
- * WHPX does not reset the MTRR MSRs on a system reset, so after a guest
- * reboot IA32_MTRR_DEF_TYPE still has E set. OVMF's PEI MemDetect asserts
- * (MtrrDefType & 0x400) == 0 and deadloops with a black screen. Write the
- * reset values x86_cpu_reset() left in env back to the hypervisor.
- */
-static void whpx_reset_mtrrs(CPUState *cpu)
-{
-    struct whpx_state *whpx = &whpx_global;
-    CPUX86State *env = cpu_env(cpu);
-    WHV_REGISTER_NAME names[1 + 11 + 2 * MSR_MTRRcap_VCNT];
-    WHV_REGISTER_VALUE vals[1 + 11 + 2 * MSR_MTRRcap_VCNT];
-    HRESULT hr;
-    int n = 0;
-    int i;
-
-    memset(vals, 0, sizeof(vals));
-    names[n] = WHvX64RegisterMsrMtrrDefType;
-    vals[n++].Reg64 = env->mtrr_deftype;
-    for (i = 0; i < 11; i++) {
-        names[n] = WHvX64RegisterMsrMtrrFix64k00000 + i;
-        vals[n++].Reg64 = env->mtrr_fixed[i];
-    }
-    for (i = 0; i < MSR_MTRRcap_VCNT; i++) {
-        names[n] = WHvX64RegisterMsrMtrrPhysBase0 + i;
-        vals[n++].Reg64 = env->mtrr_var[i].base;
-        names[n] = WHvX64RegisterMsrMtrrPhysMask0 + i;
-        vals[n++].Reg64 = env->mtrr_var[i].mask;
-    }
-
-    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
-        whpx->partition, cpu->cpu_index, names, n, vals);
-    if (FAILED(hr)) {
-        warn_report("WHPX: Failed to reset MTRRs, hr=%08lx", hr);
-    } else if (getenv("WINQ_RESET_DEBUG")) {
-        fprintf(stderr, "[reset] vcpu %d mtrr deftype -> 0x%llx\n",
-                cpu->cpu_index, (unsigned long long)env->mtrr_deftype);
-    }
-}
-
-/*
- * WHPX also keeps the Hyper-V synthetic MSRs across a system reset: the
- * hypercall and reference-TSC overlay pages, the guest OS id and the SynIC
- * (SCONTROL/SIMP/SIEFP/SINTx) the previous OS kernel programmed. After a
- * guest reboot the old kernel's synthetic interrupts keep arriving on the
- * old vectors, which the firmware sees as exceptions (#MC, vector 0x12),
- * and the overlay pages sit on top of RAM the firmware now uses.
- * Put them back to their architectural reset values.
- */
-/*
  * Set once any vCPU has run since the last partition reset. Windows locks
  * the Hyper-V hypercall MSR, which no per-VP register write can undo, so a
  * guest reboot needs a partition-wide reset (as the arm64 WHPX code does).
@@ -700,6 +618,15 @@ static void whpx_reset_partition(void)
     }
 }
 
+/*
+ * WHPX also keeps the Hyper-V synthetic MSRs across a system reset: the
+ * hypercall and reference-TSC overlay pages, the guest OS id and the SynIC
+ * (SCONTROL/SIMP/SIEFP/SINTx) the previous OS kernel programmed. After a
+ * guest reboot the old kernel's synthetic interrupts keep arriving on the
+ * old vectors, which the firmware sees as exceptions (#MC, vector 0x12),
+ * and the overlay pages sit on top of RAM the firmware now uses.
+ * Put them back to their architectural reset values.
+ */
 static void whpx_reset_hyperv(CPUState *cpu)
 {
     struct whpx_state *whpx = &whpx_global;
@@ -788,29 +715,28 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
 
     assert(cpu_is_stopped(cpu) || qemu_cpu_is_self(cpu));
 
-    if (level == WHPX_LEVEL_RESET_STATE && !whpx_reset_vcpu_state(cpu)) {
-        BQL_LOCK_GUARD();
-        vm_stop(RUN_STATE_INTERNAL_ERROR);
-        return;
+    if (level == WHPX_LEVEL_RESET_STATE) {
+        /*
+         * First vCPU of a reset round resets the whole partition, before
+         * any per-VP state is written, so the writes below stick.
+         */
+        whpx_reset_partition();
+        /* Pending events, AP wait-for-SIPI and MTRRs (Reims). */
+        if (!whpx_reset_vcpu_state(cpu)) {
+            BQL_LOCK_GUARD();
+            vm_stop(RUN_STATE_INTERNAL_ERROR);
+            return;
+        }
+        /* Hyper-V synthetic MSRs and SynIC (WINQ). */
+        whpx_reset_hyperv(cpu);
     }
 
     /*
      * Following MSRs have side effects on the guest or are too heavy for
      * runtime. Limit them to full state update.
      */
-    if (level == WHPX_LEVEL_RESET_STATE) {
-        /* First vCPU of a reset round resets the whole partition. */
-        whpx_reset_partition();
-    }
-
     if (level >= WHPX_LEVEL_RESET_STATE) {
         whpx_set_tsc(cpu);
-        whpx_reset_activity_state(cpu);
-        /* get_registers doesn't read MTRRs back, so only push on reset. */
-        if (level == WHPX_LEVEL_RESET_STATE) {
-            whpx_reset_mtrrs(cpu);
-            whpx_reset_hyperv(cpu);
-        }
     }
 
     memset(&vcxt, 0, sizeof(struct whpx_register_set));

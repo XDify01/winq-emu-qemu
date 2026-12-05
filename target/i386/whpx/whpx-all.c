@@ -472,6 +472,34 @@ static void whpx_reset_mtrrs(CPUState *cpu)
  * and the overlay pages sit on top of RAM the firmware now uses.
  * Put them back to their architectural reset values.
  */
+/*
+ * Set once any vCPU has run since the last partition reset. Windows locks
+ * the Hyper-V hypercall MSR, which no per-VP register write can undo, so a
+ * guest reboot needs a partition-wide reset (as the arm64 WHPX code does).
+ */
+static bool whpx_partition_ran;
+
+static void whpx_reset_partition(void)
+{
+    struct whpx_state *whpx = &whpx_global;
+    HRESULT hr;
+
+    if (!qatomic_xchg(&whpx_partition_ran, false)) {
+        return;
+    }
+    if (!whp_dispatch.WHvResetPartition) {
+        warn_report("WHPX: WHvResetPartition not available, "
+                    "guest reboot may hang");
+        return;
+    }
+    hr = whp_dispatch.WHvResetPartition(whpx->partition);
+    if (FAILED(hr)) {
+        warn_report("WHPX: WHvResetPartition failed, hr=%08lx", hr);
+    } else if (getenv("WINQ_RESET_DEBUG")) {
+        fprintf(stderr, "[reset] partition reset\n");
+    }
+}
+
 static void whpx_reset_hyperv(CPUState *cpu)
 {
     struct whpx_state *whpx = &whpx_global;
@@ -564,6 +592,11 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
      * Following MSRs have side effects on the guest or are too heavy for
      * runtime. Limit them to full state update.
      */
+    if (level == WHPX_LEVEL_RESET_STATE) {
+        /* First vCPU of a reset round resets the whole partition. */
+        whpx_reset_partition();
+    }
+
     if (level >= WHPX_LEVEL_RESET_STATE) {
         whpx_set_tsc(cpu);
         whpx_reset_activity_state(cpu);
@@ -2072,6 +2105,7 @@ int whpx_vcpu_run(CPUState *cpu)
 
         whpx_inject_exceptions(cpu);
 
+        qatomic_set(&whpx_partition_ran, true);
         hr = whp_dispatch.WHvRunVirtualProcessor(
             whpx->partition, cpu->cpu_index,
             &vcpu->exit_ctx, sizeof(vcpu->exit_ctx));

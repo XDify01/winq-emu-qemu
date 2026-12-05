@@ -1340,11 +1340,124 @@ static bool exec_xadd(CPUX86State *env, struct x86_decode *decode)
     return 0;
 }
 
+/*
+ * WINQ: SSE/SSE2 register<->memory moves (movups/movaps/movdqu/movdqa/
+ * movntdq/movss/movsd/movq/movd/movlps/movhps/lddqu). Windows kernel-mode
+ * memcpy uses these, so they show up when a guest driver copies into memory
+ * that traps to the emulator. Only the memory forms are handled. The caller
+ * must load env->xmm_regs before and store them back after.
+ */
+static bool exec_movxmm(CPUX86State *env, struct x86_decode *decode)
+{
+    uint8_t op = decode->opcode[1];
+    int pfx = decode->op_size_override ? 0x66 : decode->rep;
+    int xmm = decode->modrm.reg | (decode->rex.r ? 8 : 0);
+    ZMMReg *r = &env->xmm_regs[xmm];
+    uint8_t buf[16];
+    int size = 0;
+    bool store = false;
+    int part = 0; /* 0 = whole/low, 1 = high qword */
+    bool zero_ext = false;
+    MMUTranslateResult res;
+    target_ulong addr;
+
+    if (decode->modrm.mod == 3) {
+        VM_PANIC("movxmm: register form trapped\n");
+    }
+
+    switch (op) {
+    case 0x10: case 0x11:
+        store = op == 0x11;
+        if (pfx == PREFIX_REP) {
+            size = 4; zero_ext = !store;
+        } else if (pfx == PREFIX_REPN) {
+            size = 8; zero_ext = !store;
+        } else {
+            size = 16;
+        }
+        break;
+    case 0x12: case 0x13: /* movlps/movlpd */
+        if (pfx == PREFIX_REP || pfx == PREFIX_REPN) { goto bad; }
+        store = op == 0x13; size = 8;
+        break;
+    case 0x16: case 0x17: /* movhps/movhpd */
+        if (pfx == PREFIX_REP || pfx == PREFIX_REPN) { goto bad; }
+        store = op == 0x17; size = 8; part = 1;
+        break;
+    case 0x28: case 0x29: case 0x2b: /* movaps/movapd, movntps/movntpd */
+        if (pfx == PREFIX_REP || pfx == PREFIX_REPN) { goto bad; }
+        store = op != 0x28; size = 16;
+        break;
+    case 0x6e: /* movd/movq xmm, r/m */
+        if (pfx != 0x66) { goto bad; }
+        size = decode->rex.w ? 8 : 4; zero_ext = true;
+        break;
+    case 0x6f: case 0x7f: /* movdqa/movdqu */
+        if (pfx != 0x66 && pfx != PREFIX_REP) { goto bad; }
+        store = op == 0x7f; size = 16;
+        break;
+    case 0x7e:
+        if (pfx == PREFIX_REP) {          /* movq xmm, m64 */
+            size = 8; zero_ext = true;
+        } else if (pfx == 0x66) {         /* movd/movq r/m, xmm */
+            store = true; size = decode->rex.w ? 8 : 4;
+        } else {
+            goto bad;
+        }
+        break;
+    case 0xd6: /* movq m64, xmm */
+        if (pfx != 0x66) { goto bad; }
+        store = true; size = 8;
+        break;
+    case 0xe7: /* movntdq */
+        if (pfx != 0x66) { goto bad; }
+        store = true; size = 16;
+        break;
+    case 0xf0: /* lddqu */
+        if (pfx != PREFIX_REPN) { goto bad; }
+        size = 16;
+        break;
+    default:
+        goto bad;
+    }
+
+    calc_modrm_operand(env, decode, &decode->op[0]);
+    addr = decode->op[0].addr;
+
+    if (store) {
+        memcpy(buf, (uint8_t *)r + part * 8, size);
+        res = x86_write_mem(env_cpu(env), buf, addr, size);
+        if (res && res != MMU_TRANSLATE_GPA_UNMAPPED) {
+            return 1;
+        }
+    } else {
+        res = x86_read_mem(env_cpu(env), buf, addr, size);
+        if (res == MMU_TRANSLATE_GPA_UNMAPPED) {
+            memset(buf, 0xff, size);
+        } else if (res) {
+            return 1;
+        }
+        if (zero_ext) {
+            r->ZMM_Q(0) = 0;
+            r->ZMM_Q(1) = 0;
+        }
+        memcpy((uint8_t *)r + part * 8, buf, size);
+    }
+
+    env->eip += decode->len;
+    return 0;
+
+bad:
+    VM_PANIC_EX("movxmm: unsupported 0f %02x prefix %02x\n", op, pfx);
+    return 1;
+}
+
 static struct cmd_handler {
     enum x86_decode_cmd cmd;
     bool (*handler)(CPUX86State *env, struct x86_decode *ins);
 } handlers[] = {
     {X86_DECODE_CMD_INVL, NULL,},
+    {X86_DECODE_CMD_MOVXMM, exec_movxmm},
     {X86_DECODE_CMD_MOV, exec_mov},
     {X86_DECODE_CMD_ADD, exec_add},
     {X86_DECODE_CMD_OR, exec_or},

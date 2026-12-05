@@ -1089,6 +1089,43 @@ void whpx_get_registers(CPUState *cpu, WHPXStateLevel level)
     x86_update_hflags(env);
 }
 
+/* WINQ: load or store XMM0-15 for the SSE move emulation path */
+static void whpx_xmm_access(CPUState *cpu, bool store)
+{
+    struct whpx_state *whpx = &whpx_global;
+    CPUX86State *env = &X86_CPU(cpu)->env;
+    WHV_REGISTER_NAME names[16];
+    WHV_REGISTER_VALUE vals[16];
+    HRESULT hr;
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        names[i] = (WHV_REGISTER_NAME)(WHvX64RegisterXmm0 + i);
+        if (store) {
+            vals[i].Reg128.Low64 = env->xmm_regs[i].ZMM_Q(0);
+            vals[i].Reg128.High64 = env->xmm_regs[i].ZMM_Q(1);
+        }
+    }
+    if (store) {
+        hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+            whpx->partition, cpu->cpu_index, names, 16, vals);
+    } else {
+        hr = whp_dispatch.WHvGetVirtualProcessorRegisters(
+            whpx->partition, cpu->cpu_index, names, 16, vals);
+    }
+    if (FAILED(hr)) {
+        error_report("WHPX: Failed to %s XMM registers, hr=%08lx",
+                     store ? "set" : "get", hr);
+        return;
+    }
+    if (!store) {
+        for (i = 0; i < 16; i++) {
+            env->xmm_regs[i].ZMM_Q(0) = vals[i].Reg128.Low64;
+            env->xmm_regs[i].ZMM_Q(1) = vals[i].Reg128.High64;
+        }
+    }
+}
+
 static int emulate_instruction(CPUState *cpu, const uint8_t *insn_bytes, size_t insn_len)
 {
     X86CPU *x86_cpu = X86_CPU(cpu);
@@ -1098,7 +1135,13 @@ static int emulate_instruction(CPUState *cpu, const uint8_t *insn_bytes, size_t 
 
     whpx_get_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
     decode_instruction_stream(env, &decode, &stream);
+    if (decode.cmd == X86_DECODE_CMD_MOVXMM) {
+        whpx_xmm_access(cpu, false);
+    }
     exec_instruction(env, &decode);
+    if (decode.cmd == X86_DECODE_CMD_MOVXMM) {
+        whpx_xmm_access(cpu, true);
+    }
     whpx_set_registers(cpu, WHPX_LEVEL_FAST_RUNTIME_STATE);
 
     return 0;
@@ -1129,6 +1172,29 @@ static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
 {
     WHV_MEMORY_ACCESS_CONTEXT *ctx = &exit_ctx->MemoryAccess;
     int ret;
+    static int dbg = -1;
+    static int dbg_count;
+
+    if (dbg < 0) {
+        dbg = getenv("WINQ_MMIO_DEBUG") != NULL;
+    }
+    if (dbg && dbg_count < 64) {
+        MemoryRegionSection sec = memory_region_find(get_system_memory(),
+                                                     ctx->Gpa, 1);
+        if (sec.mr && memory_region_is_ram(sec.mr)) {
+            dbg_count++;
+            fprintf(stderr, "[mmio] exit on RAM region '%s' gpa 0x%llx "
+                    "off 0x%llx insn %02x %02x %02x %02x\n",
+                    memory_region_name(sec.mr),
+                    (unsigned long long)ctx->Gpa,
+                    (unsigned long long)sec.offset_within_region,
+                    ctx->InstructionBytes[0], ctx->InstructionBytes[1],
+                    ctx->InstructionBytes[2], ctx->InstructionBytes[3]);
+        }
+        if (sec.mr) {
+            memory_region_unref(sec.mr);
+        }
+    }
 
     bql_lock();
     ret = emulate_instruction(cpu, ctx->InstructionBytes, ctx->InstructionByteCount);

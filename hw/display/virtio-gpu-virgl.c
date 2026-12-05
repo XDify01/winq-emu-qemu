@@ -178,7 +178,7 @@ static void virtio_gpu_virgl_win32_drop_scanout(VirtIOGPU *g,
     int i;
 
     for (i = 0; i < g->parent_obj.conf.max_outputs; i++) {
-        if (res->base.scanout_bitmask & (1 << i)) {
+        if (g->parent_obj.scanout[i].resource_id == res->base.resource_id) {
             virtio_gpu_disable_scanout(g, i);
         }
     }
@@ -673,7 +673,7 @@ static void virtio_gpu_virgl_win32_present(VirtIOGPU *g, int idx, int x, int y,
 {
     struct virtio_gpu_scanout *so = &g->parent_obj.scanout[idx];
     struct virtio_gpu_virgl_resource *res;
-    uint32_t bpp = so->fb.bytes_pp;
+    uint32_t bpp = DIV_ROUND_UP(PIXMAN_FORMAT_BPP(so->fb.format), 8);
     uint8_t *src, *dst;
     int dstride, i;
 

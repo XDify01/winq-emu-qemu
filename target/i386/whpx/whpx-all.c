@@ -480,21 +480,43 @@ static void whpx_reset_hyperv(CPUState *cpu)
     HRESULT hr;
     int n = 0;
     int i;
+    bool ok = true;
 
     if (!whpx->hyperv_enlightenments_allowed) {
         return;
     }
 
-    memset(vals, 0, sizeof(vals));
-    names[n++] = WHvX64RegisterHypercall;
-    names[n++] = WHvRegisterGuestOsId;
-    names[n++] = WHvRegisterReferenceTsc;
-    names[n++] = WHvRegisterVpAssistPage;
-
-    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
-        whpx->partition, cpu->cpu_index, names, n, vals);
-    if (FAILED(hr)) {
-        warn_report("WHPX: Failed to reset Hyper-V MSRs, hr=%08lx", hr);
+    /*
+     * Write one at a time: on reboot a batched write is rejected
+     * (hr=c0350005) and nothing gets cleared. Hypercall may be locked by
+     * the guest (TLFS bit 1), so clear GuestOsId first.
+     */
+    {
+        static const struct {
+            WHV_REGISTER_NAME name;
+            const char *str;
+        } hv[] = {
+            { WHvRegisterGuestOsId, "GuestOsId" },
+            { WHvX64RegisterHypercall, "Hypercall" },
+            { WHvRegisterReferenceTsc, "ReferenceTsc" },
+            { WHvRegisterVpAssistPage, "VpAssistPage" },
+        };
+        for (i = 0; i < ARRAY_SIZE(hv); i++) {
+            WHV_REGISTER_VALUE v;
+            memset(&v, 0, sizeof(v));
+            hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+                whpx->partition, cpu->cpu_index, &hv[i].name, 1, &v);
+            if (FAILED(hr)) {
+                WHV_REGISTER_VALUE cur;
+                memset(&cur, 0, sizeof(cur));
+                whp_dispatch.WHvGetVirtualProcessorRegisters(
+                    whpx->partition, cpu->cpu_index, &hv[i].name, 1, &cur);
+                warn_report("WHPX: vcpu %d reset %s failed, hr=%08lx "
+                            "(current 0x%016llx)", cpu->cpu_index, hv[i].str,
+                            hr, (unsigned long long)cur.Reg64);
+                ok = false;
+            }
+        }
     }
 
     if (whpx_irqchip_in_kernel()) {
@@ -513,12 +535,13 @@ static void whpx_reset_hyperv(CPUState *cpu)
             whpx->partition, cpu->cpu_index, names, n, vals);
         if (FAILED(hr)) {
             warn_report("WHPX: Failed to reset SynIC, hr=%08lx", hr);
+            ok = false;
         }
     }
 
     if (getenv("WINQ_RESET_DEBUG")) {
-        fprintf(stderr, "[reset] vcpu %d hyperv msrs cleared\n",
-                cpu->cpu_index);
+        fprintf(stderr, "[reset] vcpu %d hyperv msrs %s\n",
+                cpu->cpu_index, ok ? "cleared" : "partly cleared");
     }
 }
 

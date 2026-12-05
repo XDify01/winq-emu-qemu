@@ -3525,8 +3525,11 @@ int whpx_accel_init(AccelState *as, MachineState *ms)
      *
      * Property is Windows 11 24H2+ / Server 2025+ only. Older Windows
      * builds return WHV_E_UNKNOWN_PROPERTY here; treat that as benign.
+     *
+     * Only when ignore-unknown-msr is in effect: with it off, upstream
+     * raises #GP for unknown MSRs from the userspace exit path.
      */
-    {
+    if (whpx->ignore_unknown_msr) {
         WHV_PARTITION_PROPERTY msr_prop;
         memset(&msr_prop, 0, sizeof(msr_prop));
         msr_prop.UnimplementedMsrAction = WHvMsrActionIgnoreWriteReadZero;

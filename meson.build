@@ -1451,8 +1451,10 @@ if not get_option('virglrenderer').auto() or have_system or have_vhost_user_gpu
   if virgl.found()
     # VIRGL_RENDERER_USE_VIDEO and get_drm_fd live behind the
     # unstable-APIs flag in virglrenderer.
+    # Keep the library's version: VIRGL_VERSION_* below is read from it.
     virgl = declare_dependency(compile_args: '-DVIRGL_RENDERER_UNSTABLE_APIS',
-                               dependencies: virgl)
+                               dependencies: virgl,
+                               version: virgl.version())
   endif
 endif
 rutabaga = not_found

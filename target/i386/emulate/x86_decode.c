@@ -1212,6 +1212,41 @@ struct decode_tbl _1op_inst[] = {
 };
 
 struct decode_tbl _2op_inst[] = {
+    /* WINQ: SSE moves and movnti, for guest copies into MMIO/blob memory */
+    {0x10, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0x11, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0x12, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0x13, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0x16, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0x17, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0x28, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0x29, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0x2b, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0x6e, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0x6f, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0x7e, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0x7f, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0xd6, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0xe7, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0xf0, X86_DECODE_CMD_MOVXMM, 0, true, decode_modrm_rm,
+     NULL, NULL, NULL, NULL},
+    {0xc3, X86_DECODE_CMD_MOV, 0, true, decode_modrm_rm, decode_modrm_reg,
+     NULL, NULL, NULL},
     {0x0, X86_DECODE_CMD_INVL, 0, true, decode_modrm_rm,
      NULL, NULL, NULL, decode_sldtgroup},
     {0x1, X86_DECODE_CMD_INVL, 0, true, decode_modrm_rm,
@@ -2159,7 +2194,7 @@ const char *decode_cmd_to_string(enum x86_decode_cmd cmd)
         "FNSTSW", "FNSETPM", "FSAVE", "FRSTOR", "FXSAVE", "FXRSTOR", "FDIV",
         "FMUL", "FSUB", "FADD", "EMMS", "MFENCE", "SFENCE", "LFENCE",
         "PREFETCH", "FST", "FABS", "FUCOM", "FUCOMI", "FLDCW",
-        "FXCH", "FCHS", "FCMOV", "FRNDINT", "FXAM", "LAST"};
+        "FXCH", "FCHS", "FCMOV", "FRNDINT", "FXAM", "MOVXMM", "LAST"};
     return cmds[cmd];
 }
 

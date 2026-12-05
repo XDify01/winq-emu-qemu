@@ -60,6 +60,10 @@ struct virtio_gpu_virgl_resource {
     struct virtio_gpu_simple_resource base;
     MemoryRegion *mr;
     void *map_fixed;
+#ifdef CONFIG_WIN32
+    void *scanout_map;      /* CPU mapping used for scanout presentation */
+    bool scanout_map_owned; /* true: we must virgl_renderer_resource_unmap */
+#endif
 };
 
 static struct virtio_gpu_virgl_resource *
@@ -163,6 +167,75 @@ static void virtio_gpu_virgl_types(void)
 
 type_init(virtio_gpu_virgl_types)
 
+#ifdef CONFIG_WIN32
+/*
+ * Windows hosts have no dmabuf import in the UI, so a blob scanout is
+ * presented by CPU-mapping the blob and showing it as a 2D surface.
+ */
+static void virtio_gpu_virgl_win32_drop_scanout(VirtIOGPU *g,
+                                                struct virtio_gpu_virgl_resource *res)
+{
+    int i;
+
+    for (i = 0; i < g->parent_obj.conf.max_outputs; i++) {
+        if (res->base.scanout_bitmask & (1 << i)) {
+            virtio_gpu_disable_scanout(g, i);
+        }
+    }
+    if (res->scanout_map && res->scanout_map_owned) {
+        virgl_renderer_resource_unmap(res->base.resource_id);
+    }
+    res->scanout_map = NULL;
+    res->scanout_map_owned = false;
+}
+
+static void *virtio_gpu_virgl_win32_scanout_ptr(struct virtio_gpu_virgl_resource *res)
+{
+    uint64_t size = 0;
+    void *data = NULL;
+    int ret;
+
+    if (res->scanout_map) {
+        return res->scanout_map;
+    }
+    if (res->mr) {
+        res->scanout_map = memory_region_get_ram_ptr(res->mr);
+        res->scanout_map_owned = false;
+        return res->scanout_map;
+    }
+    ret = virgl_renderer_resource_map(res->base.resource_id, &data, &size);
+    if (ret || !data) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "win32 scanout: map res %u failed: %d\n",
+                      res->base.resource_id, ret);
+        return NULL;
+    }
+    res->scanout_map = data;
+    res->scanout_map_owned = true;
+    return data;
+}
+#endif
+
+#ifdef _WIN32
+/* True if every page in [p, p + len) is committed and accessible. */
+static bool winq_range_committed(void *p, uint64_t len)
+{
+    uint8_t *cur = p, *end = (uint8_t *)p + len;
+
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+
+        if (!VirtualQuery(cur, &mbi, sizeof(mbi)) ||
+            mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            return false;
+        }
+        cur = (uint8_t *)mbi.BaseAddress + mbi.RegionSize;
+    }
+    return true;
+}
+#endif
+
 static int
 virtio_gpu_virgl_map_resource_blob(VirtIOGPU *g,
                                    struct virtio_gpu_virgl_resource *res,
@@ -219,12 +292,41 @@ virtio_gpu_virgl_map_resource_blob(VirtIOGPU *g,
     }
 #endif
 
-    ret = virgl_renderer_resource_map(res->base.resource_id, &data, &size);
-    if (ret) {
-        qemu_log_mask(LOG_GUEST_ERROR, "%s: failed to map virgl resource: %s\n",
-                      __func__, strerror(-ret));
-        return ret;
+#ifdef CONFIG_WIN32
+    if (res->scanout_map && res->scanout_map_owned) {
+        /* scanout already mapped it; hand the mapping over to the MR */
+        data = res->scanout_map;
+        size = res->base.blob_size;
+        res->scanout_map_owned = false;
+    } else
+#endif
+    {
+        ret = virgl_renderer_resource_map(res->base.resource_id, &data, &size);
+        if (ret) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "%s: failed to map virgl resource: %s\n",
+                          __func__, strerror(-ret));
+            return ret;
+        }
     }
+
+#ifdef _WIN32
+    /*
+     * WHPX only maps page-aligned RAM regions into the guest. Vulkan blobs
+     * often have an unaligned size (e.g. 518400), which made WHPX skip the
+     * whole blob, so every guest access trapped to the emulator. Round up
+     * to whole pages when the host pages behind the tail are committed.
+     */
+    {
+        uint64_t page = qemu_real_host_page_size();
+        uint64_t aligned = ROUND_UP(size, page);
+
+        if (aligned != size && QEMU_PTR_IS_ALIGNED(data, page) &&
+            winq_range_committed(data, aligned)) {
+            size = aligned;
+        }
+    }
+#endif
 
     vmr = g_new0(struct virtio_gpu_virgl_hostmem_region, 1);
     name = g_strdup_printf("blob[%" PRIu32 "]", res->base.resource_id);
@@ -272,6 +374,12 @@ virtio_gpu_virgl_unmap_resource_blob(VirtIOGPU *g,
     if (!mr) {
         return 0;
     }
+
+#ifdef CONFIG_WIN32
+    if (res->scanout_map) {
+        virtio_gpu_virgl_win32_drop_scanout(g, res);
+    }
+#endif
 
     vmr = to_hostmem_region(res->mr);
 
@@ -427,6 +535,9 @@ virtio_gpu_virgl_resource_unref(VirtIOGPU *g,
 #if VIRGL_VERSION_MAJOR >= 1
     int ret;
 
+#ifdef CONFIG_WIN32
+    virtio_gpu_virgl_win32_drop_scanout(g, res);
+#endif
     ret = virtio_gpu_virgl_unmap_resource_blob(g, res, suspended);
     if (ret) {
         return ret;
@@ -527,6 +638,56 @@ static void virgl_cmd_context_destroy(VirtIOGPU *g,
     virgl_renderer_context_destroy(cd.hdr.ctx_id);
 }
 
+#ifdef CONFIG_WIN32
+/*
+ * Copy the flushed rect from the blob mapping into the scanout's own
+ * surface. The surface stays the same across page flips, so the UI keeps
+ * its texture and only uploads the changed rect.
+ */
+static void virtio_gpu_virgl_win32_present(VirtIOGPU *g, int idx, int x, int y,
+                                           int w, int h)
+{
+    struct virtio_gpu_scanout *so = &g->parent_obj.scanout[idx];
+    struct virtio_gpu_virgl_resource *res;
+    uint32_t bpp = so->fb.bytes_pp;
+    uint8_t *src, *dst;
+    int dstride, i;
+
+    res = virtio_gpu_virgl_find_resource(g, so->resource_id);
+    if (!res || !res->scanout_map || !so->ds) {
+        return;
+    }
+
+    if (x < 0) {
+        w += x;
+        x = 0;
+    }
+    if (y < 0) {
+        h += y;
+        y = 0;
+    }
+    w = MIN(w, (int)surface_width(so->ds) - x);
+    h = MIN(h, (int)surface_height(so->ds) - y);
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+
+#ifdef VIRGL_RENDERER_HAS_RESOURCE_READBACK
+    virgl_renderer_resource_readback(so->resource_id);
+#endif
+
+    src = (uint8_t *)res->scanout_map + so->fb.offset;
+    dst = surface_data(so->ds);
+    dstride = surface_stride(so->ds);
+    for (i = y; i < y + h; i++) {
+        memcpy(dst + (size_t)i * dstride + (size_t)x * bpp,
+               src + (size_t)i * so->fb.stride + (size_t)x * bpp,
+               (size_t)w * bpp);
+    }
+    dpy_gfx_update(so->con, x, y, w, h);
+}
+#endif
+
 static void virtio_gpu_rect_update(VirtIOGPU *g, int idx, int x, int y,
                                 int width, int height)
 {
@@ -534,6 +695,14 @@ static void virtio_gpu_rect_update(VirtIOGPU *g, int idx, int x, int y,
         return;
     }
 
+#ifdef CONFIG_WIN32
+    if (g->parent_obj.scanout[idx].ds) {
+        struct virtio_gpu_scanout *so = &g->parent_obj.scanout[idx];
+        virtio_gpu_virgl_win32_present(g, idx, x - so->x, y - so->y,
+                                       width, height);
+        return;
+    }
+#endif
     dpy_gl_update(g->parent_obj.scanout[idx].con, x, y, width, height);
 }
 
@@ -597,6 +766,9 @@ static void virgl_cmd_set_scanout(VirtIOGPU *g,
         qemu_console_resize(g->parent_obj.scanout[ss.scanout_id].con,
                             ss.r.width, ss.r.height);
         virgl_renderer_force_ctx_0();
+#ifdef CONFIG_WIN32
+        g->parent_obj.scanout[ss.scanout_id].ds = NULL;
+#endif
         dpy_gl_scanout_texture(
             g->parent_obj.scanout[ss.scanout_id].con, info.tex_id,
             info.flags & VIRTIO_GPU_RESOURCE_FLAG_Y_0_TOP,
@@ -1013,17 +1185,63 @@ static void virgl_cmd_set_scanout_blob(VirtIOGPU *g,
         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID;
         return;
     }
+#ifndef CONFIG_WIN32
     if (res->base.dmabuf_fd < 0) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: resource not backed by dmabuf %d\n",
                       __func__, ss.resource_id);
         cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
         return;
     }
+#endif
 
     if (!virtio_gpu_scanout_blob_to_fb(&fb, &ss, res->base.blob_size)) {
         cmd->error = VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER;
         return;
     }
+
+#ifdef CONFIG_WIN32
+    {
+        struct virtio_gpu_scanout *so = &g->parent_obj.scanout[ss.scanout_id];
+        uint8_t *ptr = virtio_gpu_virgl_win32_scanout_ptr(res);
+
+        if (getenv("WINQ_SCANOUT_DEBUG")) {
+            fprintf(stderr, "[scanout] set_scanout_blob id %u res %u %ux%u "
+                    "fmt %u stride %u off %u blob_size %" PRIu64 " ptr %p\n",
+                    ss.scanout_id, ss.resource_id, ss.r.width, ss.r.height,
+                    ss.format, ss.strides[0], ss.offsets[0],
+                    res->base.blob_size, ptr);
+        }
+        if (!ptr) {
+            cmd->error = VIRTIO_GPU_RESP_ERR_UNSPEC;
+            return;
+        }
+        g->parent_obj.enable = 1;
+        if (!so->ds ||
+            surface_width(so->ds) != ss.r.width ||
+            surface_height(so->ds) != ss.r.height ||
+            surface_format(so->ds) != fb.format) {
+            /* own buffer, reused across flips; filled on flush */
+            pixman_image_t *img = pixman_image_create_bits(fb.format,
+                                                           ss.r.width,
+                                                           ss.r.height,
+                                                           NULL, 0);
+            if (!img) {
+                cmd->error = VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+                return;
+            }
+            dpy_gl_scanout_disable(so->con);
+            so->ds = qemu_create_displaysurface_pixman(img);
+            pixman_image_unref(img);
+            dpy_gfx_replace_surface(so->con, so->ds);
+            virtio_gpu_update_scanout(g, ss.scanout_id, &res->base, &fb, &ss.r);
+            virtio_gpu_virgl_win32_present(g, ss.scanout_id, 0, 0,
+                                           ss.r.width, ss.r.height);
+            return;
+        }
+        virtio_gpu_update_scanout(g, ss.scanout_id, &res->base, &fb, &ss.r);
+        return;
+    }
+#endif
 
     g->parent_obj.enable = 1;
     if (virtio_gpu_update_dmabuf(g, ss.scanout_id, &res->base, &fb, &ss.r)) {

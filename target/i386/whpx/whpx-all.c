@@ -500,7 +500,9 @@ static void whpx_reset_hyperv(CPUState *cpu)
     if (whpx_irqchip_in_kernel()) {
         n = 0;
         memset(vals, 0, sizeof(vals));
-        names[n++] = WHvRegisterScontrol;
+        /* SCONTROL resets to Enable=1 (as KVM's SynIC); 0 hangs Windows. */
+        names[n] = WHvRegisterScontrol;
+        vals[n++].Reg64 = 1;
         names[n++] = WHvRegisterSiefp;
         names[n++] = WHvRegisterSimp;
         for (i = 0; i < 16; i++) {

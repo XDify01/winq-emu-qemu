@@ -16,6 +16,8 @@
 #include "qemu/mmap-alloc.h"
 #include "qemu/module.h"
 #include "qemu/error-report.h"
+#include "qemu/main-loop.h"
+#include "system/cpus.h"
 #include "qapi/error.h"
 #include "system/system.h"
 #include "hw/virtio/virtio.h"
@@ -87,6 +89,17 @@ static void virtio_gpu_gl_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
     virtio_gpu_virgl_fence_poll(g);
 }
 
+/*
+ * WINQ: the scanout reset swaps the console surface, which makes the SDL GL
+ * context current and deletes textures. GL contexts are bound to the main
+ * thread; on a vCPU thread (guest writing the PCI status register) there is
+ * no context, and on Windows epoxy then calls a NULL glDeleteTextures.
+ */
+static void virtio_gpu_gl_reset_scanout_bh(void *opaque)
+{
+    virtio_gpu_virgl_reset_scanout(VIRTIO_GPU(opaque));
+}
+
 static void virtio_gpu_gl_reset(VirtIODevice *vdev)
 {
     VirtIOGPU *g = VIRTIO_GPU(vdev);
@@ -99,7 +112,12 @@ static void virtio_gpu_gl_reset(VirtIODevice *vdev)
      * thread, and when the renderer is unblocked.
      */
     if (gl->renderer_state == RS_INITED) {
-        virtio_gpu_virgl_reset_scanout(g);
+        if (qemu_in_vcpu_thread()) {
+            aio_bh_schedule_oneshot(qemu_get_aio_context(),
+                                    virtio_gpu_gl_reset_scanout_bh, g);
+        } else {
+            virtio_gpu_virgl_reset_scanout(g);
+        }
         gl->renderer_state = RS_RESET;
     }
 }

@@ -423,6 +423,46 @@ static void whpx_reset_activity_state(CPUState *cpu)
     }
 }
 
+/*
+ * WHPX does not reset the MTRR MSRs on a system reset, so after a guest
+ * reboot IA32_MTRR_DEF_TYPE still has E set. OVMF's PEI MemDetect asserts
+ * (MtrrDefType & 0x400) == 0 and deadloops with a black screen. Write the
+ * reset values x86_cpu_reset() left in env back to the hypervisor.
+ */
+static void whpx_reset_mtrrs(CPUState *cpu)
+{
+    struct whpx_state *whpx = &whpx_global;
+    CPUX86State *env = cpu_env(cpu);
+    WHV_REGISTER_NAME names[1 + 11 + 2 * MSR_MTRRcap_VCNT];
+    WHV_REGISTER_VALUE vals[1 + 11 + 2 * MSR_MTRRcap_VCNT];
+    HRESULT hr;
+    int n = 0;
+    int i;
+
+    memset(vals, 0, sizeof(vals));
+    names[n] = WHvX64RegisterMsrMtrrDefType;
+    vals[n++].Reg64 = env->mtrr_deftype;
+    for (i = 0; i < 11; i++) {
+        names[n] = WHvX64RegisterMsrMtrrFix64k00000 + i;
+        vals[n++].Reg64 = env->mtrr_fixed[i];
+    }
+    for (i = 0; i < MSR_MTRRcap_VCNT; i++) {
+        names[n] = WHvX64RegisterMsrMtrrPhysBase0 + i;
+        vals[n++].Reg64 = env->mtrr_var[i].base;
+        names[n] = WHvX64RegisterMsrMtrrPhysMask0 + i;
+        vals[n++].Reg64 = env->mtrr_var[i].mask;
+    }
+
+    hr = whp_dispatch.WHvSetVirtualProcessorRegisters(
+        whpx->partition, cpu->cpu_index, names, n, vals);
+    if (FAILED(hr)) {
+        warn_report("WHPX: Failed to reset MTRRs, hr=%08lx", hr);
+    } else if (getenv("WINQ_RESET_DEBUG")) {
+        fprintf(stderr, "[reset] vcpu %d mtrr deftype -> 0x%llx\n",
+                cpu->cpu_index, (unsigned long long)env->mtrr_deftype);
+    }
+}
+
 void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
 {
     struct whpx_state *whpx = &whpx_global;
@@ -445,6 +485,10 @@ void whpx_set_registers(CPUState *cpu, WHPXStateLevel level)
     if (level >= WHPX_LEVEL_RESET_STATE) {
         whpx_set_tsc(cpu);
         whpx_reset_activity_state(cpu);
+        /* get_registers doesn't read MTRRs back, so only push on reset. */
+        if (level == WHPX_LEVEL_RESET_STATE) {
+            whpx_reset_mtrrs(cpu);
+        }
     }
 
     memset(&vcxt, 0, sizeof(struct whpx_register_set));

@@ -876,7 +876,12 @@ bool virtio_gpu_scanout_blob_to_fb(struct virtio_gpu_framebuffer *fb,
     offset = (uint64_t)ss->offsets[0] + (uint64_t)ss->r.x * bytes_pp +
              (uint64_t)ss->r.y * fb->stride;
 
-    fbend = offset + (uint64_t)fb->stride * ss->r.height;
+    if (ss->r.width == 0 || ss->r.height == 0) {
+        return false;
+    }
+
+    fbend = offset + (uint64_t)fb->stride * (ss->r.height - 1) +
+            (uint64_t)ss->r.width * bytes_pp;
 
     if (offset > UINT32_MAX || fbend > blob_size) {
         qemu_log_mask(LOG_GUEST_ERROR,

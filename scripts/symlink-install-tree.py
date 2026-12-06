@@ -28,19 +28,15 @@ for source, dest in json.loads(out).items():
         raise e
     try:
         os.symlink(source, bundle_dest)
-    except OSError as e:
-        if e.errno == errno.EEXIST:
-            pass
-        elif os.name == 'nt':
-            # Windows without Developer Mode: fall back to copying
-            try:
-                if os.path.isdir(source):
-                    shutil.copytree(source, bundle_dest, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(source, bundle_dest)
-            except Exception as copy_err:
-                print(f'error copying {source} -> {bundle_dest}: {copy_err}',
-                      file=sys.stderr)
-        else:
+    except BaseException as e:
+        if (os.name == 'nt' and isinstance(e, OSError)
+                and getattr(e, 'winerror', None) == 1314):
+            if os.path.isfile(source):
+                shutil.copy2(source, bundle_dest)
+            continue
+        if not isinstance(e, OSError) or e.errno != errno.EEXIST:
+            if os.name == 'nt':
+                print('Please enable Developer Mode to support soft link '
+                      'without Administrator permission')
             print(f'error making symbolic link {dest}', file=sys.stderr)
             raise e

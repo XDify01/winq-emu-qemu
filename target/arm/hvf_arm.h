@@ -11,6 +11,7 @@
 #ifndef QEMU_HVF_ARM_H
 #define QEMU_HVF_ARM_H
 
+#include "system/hvf.h"
 #include "target/arm/cpu-qom.h"
 
 /**
@@ -21,6 +22,12 @@
 void hvf_arm_init_debug(void);
 
 void hvf_arm_set_cpu_features_from_host(ARMCPU *cpu);
+
+/*
+ * If set, called on a stage 2 fault on an instruction fetch, with the fault's
+ * IPA. Returns true if it handled the fault.
+ */
+extern bool (*hvf_arm_exec_fault)(CPUState *cpu, hwaddr ipa);
 
 /*
  * We need access to types from macOS SDK >=15.2, so expose stubs if the
@@ -35,6 +42,10 @@ void hvf_arm_set_cpu_features_from_host(ARMCPU *cpu);
         if (__builtin_available(macOS 15.2, *)) {
             size_t svl_bytes;
             hv_return_t result = hv_sme_config_get_max_svl_bytes(&svl_bytes);
+            /* Nested virt not supported together with SME right now. */
+            if (hvf_nested_virt_enabled()) {
+                return false;
+            }
             if (result == HV_UNSUPPORTED) {
                 return false;
             }

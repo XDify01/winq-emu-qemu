@@ -24,7 +24,9 @@
 #include "qapi/qapi-types-common.h"
 #include "qapi/qapi-visit-common.h"
 #include "migration/blocker.h"
+#ifdef TARGET_I386
 #include "host-cpu.h"
+#endif
 #include "accel/accel-cpu-target.h"
 #include <winerror.h>
 
@@ -396,7 +398,8 @@ static void whpx_log_sync(MemoryListener *listener,
         return;
     }
 
-    memory_region_set_dirty(mr, 0, int128_get64(section->size));
+    memory_region_set_dirty(mr, section->offset_within_region,
+                             int128_get64(section->size));
 }
 
 static MemoryListener whpx_memory_listener = {
@@ -544,7 +547,9 @@ static void whpx_cpu_accel_class_init(ObjectClass *oc, const void *data)
 {
     AccelCPUClass *acc = ACCEL_CPU_CLASS(oc);
 
+#ifdef TARGET_I386
     acc->cpu_target_realize = host_cpu_realizefn;
+#endif
     acc->cpu_instance_init = whpx_cpu_instance_init;
 }
 
@@ -574,6 +579,8 @@ static void whpx_accel_class_init(ObjectClass *oc, const void *data)
         NULL, NULL);
     object_class_property_set_description(oc, "hyperv",
         "Configure Hyper-V enlightenments");
+
+    whpx_arch_accel_class_init(oc);
 }
 
 static void whpx_accel_instance_init(Object *obj)
@@ -586,6 +593,11 @@ static void whpx_accel_instance_init(Object *obj)
 
     whpx->hyperv_enlightenments_allowed = true;
     whpx->hyperv_enlightenments_required = false;
+    /* Value determined at whpx_accel_init */
+    whpx->hyperv_enlightenments_enabled = false;
+    whpx->ignore_unknown_msr = true;
+    whpx->intercept_msr_gp = false;
+    whpx->separate_security_domain = true;
 }
 
 static const TypeInfo whpx_accel_type = {
